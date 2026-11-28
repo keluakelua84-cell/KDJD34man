@@ -1,0 +1,321 @@
+local URL = "https://raw.githubusercontent.com/keluakelua84-cell/ZINCO-V3/refs/heads/main/ZINCO.%20LUA"
+
+local src = game:HttpGet(URL)
+
+-- only the inventory icon builder changes. everything else is the original script.
+local ICONS = [=[
+local SKIP_KEYS = {
+    Description = true, ImageId = true, ItemGUID = true, RarityName = true,
+    AmmoType = true, OverrideAmmoType = true, DisplayName = true,
+}
+
+-- real item names: the game keeps them in its own modules, enemy tools only carry scrambled stats.
+-- stats are matched against the game's item definitions to recover the name.
+local labelCache = setmetatable({}, { __mode = "k" })
+local defs, defsAt = {}, 0
+local TRIVIAL_KEYS = {
+    Description = true, ImageId = true, ItemGUID = true, ServerEquippedAt = true,
+    DisplayName = true, Name = true,
+}
+
+local function sig(v)
+    if type(v) == "number" then
+        if v == 0 or v == 1 then return nil end
+        return string.format("n%.4g", v)
+    elseif type(v) == "string" then
+        if v == "" or #v > 24 or v:find("^rbxassetid") or v:find("^{") or v == "melee" then return nil end
+        return "s" .. v
+    end
+    return nil
+end
+
+local function sigSet(tbl)
+    local set, n = {}, 0
+    for k, v in pairs(tbl) do
+        if not TRIVIAL_KEYS[k] then
+            local s = sig(v)
+            if s and not set[s] then
+                set[s] = true
+                n += 1
+            end
+        end
+    end
+    return set, n
+end
+
+local function addDef(name, tbl)
+    if type(name) ~= "string" or name == "" then return end
+    local set, n = sigSet(tbl)
+    if n >= 3 then table.insert(defs, { name = name, set = set, n = n }) end
+end
+
+local function walkDefs(t, name, depth, seen)
+    if type(t) ~= "table" or depth > 3 or seen[t] then return end
+    seen[t] = true
+    local nm = rawget(t, "DisplayName")
+    if type(nm) ~= "string" then nm = rawget(t, "Name") end
+    if type(nm) ~= "string" then nm = name end
+    addDef(nm, t)
+    for k, v in pairs(t) do
+        if type(v) == "table" then
+            walkDefs(v, type(k) == "string" and k or nm, depth + 1, seen)
+        end
+    end
+end
+
+local function buildDefs()
+    defs = {}
+    defsAt = os.clock()
+    labelCache = setmetatable({}, { __mode = "k" })
+    pcall(function()
+        local RS = game:GetService("ReplicatedStorage")
+        local mods = RS:FindFirstChild("Modules")
+        local gm = mods and mods:FindFirstChild("Game")
+        if not gm then return end
+        local mlist = {}
+        local it = gm:FindFirstChild("ItemTypes")
+        if it then
+            for _, m in ipairs(it:GetDescendants()) do
+                if m:IsA("ModuleScript") then table.insert(mlist, m) end
+            end
+        end
+        local cs = gm:FindFirstChild("CrateSystem")
+        local cw = cs and cs:FindFirstChild("Weapons", true)
+        if cw and cw:IsA("ModuleScript") then table.insert(mlist, cw) end
+        for _, m in ipairs(mlist) do
+            local ok, res = pcall(require, m)
+            if ok and type(res) == "table" then pcall(walkDefs, res, m.Name, 0, {}) end
+        end
+    end)
+    -- your own tools carry their real names
+    local lp = Players.LocalPlayer
+    for _, box in ipairs({ lp.Character, lp:FindFirstChildOfClass("Backpack") }) do
+        if box then
+            for _, t in ipairs(box:GetChildren()) do
+                if t:IsA("Tool") and not t.Name:match("^%d+$") then
+                    addDef(t.Name, t:GetAttributes())
+                end
+            end
+        end
+    end
+end
+
+local function matchName(tool)
+    local set = sigSet(tool:GetAttributes())
+    local best, bestScore = nil, 0
+    for _, d in ipairs(defs) do
+        local score = 0
+        for s in pairs(d.set) do
+            if set[s] then score += 1 end
+        end
+        if score >= 3 and score / d.n >= 0.5 and score > bestScore then
+            best, bestScore = d.name, score
+        end
+    end
+    return best
+end
+
+-- fallback when the game modules can't be read: names from the game's own case lists,
+-- matched by rarity, ammo type, magazine size and durability
+local function gunName(attrs)
+    local ammo = attrs.OverrideAmmoType or attrs.AmmoType
+    ammo = type(ammo) == "string" and ammo:lower() or ""
+    local rar = attrs.RarityName
+    local mag = tonumber(attrs.MagSize) or 0
+    local dur = tonumber(attrs.Durability) or 0
+    if rar == "Uncommon" and ammo == "pistol" then
+        if mag == 8 then return "C9" end
+        if mag == 10 then return "G3" end
+    end
+    if rar == "Omega" then
+        if mag == 10 then return "AWP" end
+        if dur >= 500 then return "M249" end
+        return "Anaconda"
+    end
+    if rar == "Legendary" then
+        if ammo == "shotgun" then return "Remington" end
+        if ammo == "pistol" then return "MP5" end
+        if ammo == "rifle" then return "AK47 / M16 / AUG" end
+        if ammo:find("arrow") or ammo:find("bolt") then return "Crossbow" end
+        return "RPG"
+    end
+    if rar == "Epic" then
+        if ammo == "shotgun" then return "Double Barrel" end
+        if ammo == "pistol" then return "Skorpion" end
+        if ammo == "rifle" then return mag == 25 and "Draco" or "M24" end
+    end
+    if rar == "Rare" then
+        if ammo == "shotgun" then return "Sawnoff" end
+        if ammo == "rifle" then return "Hunting Rifle" end
+        if ammo == "pistol" then return mag >= 20 and "Micro Uzi" or "Glock / P226" end
+    end
+    local name = ammo ~= "" and (ammo:sub(1, 1):upper() .. ammo:sub(2)) or "Gun"
+    return mag > 0 and (name .. " " .. mag) or name
+end
+
+local function meleeName(attrs)
+    local rar = attrs.RarityName
+    local dur = tonumber(attrs.Durability) or 0
+    if rar == "Legendary" then
+        if dur == 120 then return "Tactical Axe" end
+        if dur == 130 then return "Tactical Shovel" end
+        if dur == 110 then return "Tactical Knife" end
+    end
+    if rar == "Uncommon" and dur == 80 then return "Baseball Bat" end
+    return "Melee"
+end
+
+-- item names taken from the game's own case odds screens
+local KNOWN = {
+    "Anaconda", "M16", "RPG", "AUG", "AK47", "Remington", "Crossbow", "MP5", "M24", "Draco",
+    "Skorpion", "Double Barrel", "Hunting Rifle", "Sawnoff", "Micro Uzi", "P226", "Glock", "G3", "C9", "Taser",
+    "Tactical Axe", "Tactical Shovel", "Tactical Knife", "Sledge Hammer", "Machete", "Barbed Baseball Bat",
+    "Metal Baseball Bat", "Baseball Bat", "Combat Axe", "Shovel", "Rusty Shovel", "Axe", "Crowbar", "Frying Pan",
+    "Wrench", "Switchblade", "Butcher Knife", "Tire Iron", "Hammer", "Shank", "Nailed Wooden Board", "Chair Leg",
+    "Metal Pipe", "Rolling Pin", "Wooden Board", "Bike Lock", "Pool Cue",
+    "Molotov", "Cinder Block", "Grenade", "Jerry Can", "Fire Cracker", "Brick", "Dumbbell Plate", "Bowling Pin",
+    "Jar", "Bottle", "Mug", "Glass", "Spray Can", "Soda Can", "Rock", "Snowball", "Pumpkin Bomb", "Milkshake",
+}
+local KNOWN_NORM = {}
+for _, n in ipairs(KNOWN) do
+    table.insert(KNOWN_NORM, { name = n, key = (n:lower():gsub("[^%w]", "")) })
+end
+
+-- enemy tools hide their name, but their model parts keep it (Meshes/c9_Cube.001 -> C9)
+local function meshName(tool)
+    local counts = {}
+    for _, d in ipairs(tool:GetDescendants()) do
+        if d:IsA("BasePart") or d:IsA("Model") then
+            local prefix = d.Name:match("^Meshes/(.-)_") or d.Name:match("^(.-)_")
+            if prefix then
+                local p = prefix:lower():gsub("[^%w]", "")
+                p = tostring(p)
+                if #p >= 2 then
+                    for _, k in ipairs(KNOWN_NORM) do
+                        if p == k.key or (#k.key >= 3 and p:sub(1, #k.key) == k.key) then
+                            counts[k.name] = (counts[k.name] or 0) + 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+    local best, bestCount = nil, 0
+    for name, c in pairs(counts) do
+        if c > bestCount or (c == bestCount and best and #name > #best) then
+            best, bestCount = name, c
+        end
+    end
+    return best
+end
+
+local function resolveLabel(tool)
+    local attrs = tool:GetAttributes()
+    local dn = attrs.DisplayName
+    if type(dn) == "string" and dn ~= "" then return dn end
+    if tool.ToolTip ~= "" then return tool.ToolTip end
+    if not tool.Name:match("^%d+$") then return tool.Name end -- real name already (your own tools)
+    if attrs.Locked == true or attrs.IsMeleeFists == true then return "Fists" end
+
+    local mn = meshName(tool)
+    if mn then return mn end
+    local m = matchName(tool)
+    if m then return m end
+
+    if attrs.HealthRestoreAmount ~= nil then return "Heal" end
+    if attrs.StaminaRestoreAmount ~= nil or attrs.SpeedMultiplier ~= nil then return "Energy" end
+    if attrs.MopCashPercentageIncrease ~= nil then return "Mop" end
+    if attrs.MagSize ~= nil or (attrs.AmmoType ~= nil and attrs.Recoil ~= nil) then
+        return gunName(attrs)
+    end
+    for k, v in pairs(attrs) do
+        if not SKIP_KEYS[k] and type(v) == "string" and v ~= "" and v ~= "melee"
+            and not v:find("^rbxassetid") and not v:find("^{") then
+            return (v:gsub("(%l)(%u)", "%1 %2"))
+        end
+    end
+    for _, v in pairs(attrs) do
+        if v == "melee" then return meleeName(attrs) end
+    end
+    if attrs.cone_angle ~= nil then return meleeName(attrs) end
+    return tool.Name
+end
+
+local function toolLabel(tool)
+    if defsAt == 0 or os.clock() - defsAt > 30 then buildDefs() end
+    local c = labelCache[tool]
+    if c and os.clock() - c.t < 8 then return c.text end
+    local text = resolveLabel(tool)
+    labelCache[tool] = { text = text, t = os.clock() }
+    return text
+end
+
+local function buildIcons(o, list)
+    for _, c in ipairs(o.row:GetChildren()) do
+        if not c:IsA("UIListLayout") then c:Destroy() end
+    end
+    for _, entry in ipairs(list) do
+        local tool = entry.tool
+        local slot = Instance.new("Frame")
+        slot.Size = UDim2.fromOffset(38, 38)
+        slot.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+        slot.BackgroundTransparency = 0.25
+        slot.BorderSizePixel = 0
+        slot.Parent = o.row
+        corner(slot, 6)
+
+        local st = Instance.new("UIStroke")
+        st.Thickness = entry.equipped and 2 or 1
+        st.Color = entry.equipped and Config.Accent or Color3.fromRGB(90, 90, 100)
+        st.Parent = slot
+
+        local function label()
+            local t = Instance.new("TextLabel")
+            t.Size = UDim2.new(1, -4, 1, -4)
+            t.Position = UDim2.fromOffset(2, 2)
+            t.BackgroundTransparency = 1
+            t.Font = Enum.Font.GothamBold
+            t.TextSize = 9
+            t.TextWrapped = true
+            t.TextColor3 = Color3.fromRGB(240, 240, 240)
+            t.Text = toolLabel(tool)
+            t.Parent = slot
+        end
+
+        local tex = tool.TextureId
+        -- 93909275221626 is the game's shared placeholder picture: it is the white X
+        if tex ~= "" and not tex:find("93909275221626", 1, true) then
+            local img = Instance.new("ImageLabel")
+            img.Size = UDim2.new(1, -6, 1, -6)
+            img.Position = UDim2.fromOffset(3, 3)
+            img.BackgroundTransparency = 1
+            img.ScaleType = Enum.ScaleType.Fit
+            img.ImageTransparency = 1
+            img.Image = tex
+            img.Parent = slot
+            task.spawn(function()
+                local t0 = os.clock()
+                while img.Parent and not img.IsLoaded and os.clock() - t0 < 2 do task.wait(0.1) end
+                if not img.Parent then return end
+                if img.IsLoaded then
+                    img.ImageTransparency = 0
+                else
+                    img:Destroy()
+                    label()
+                end
+            end)
+        else
+            label()
+        end
+    end
+end
+
+]=]
+
+local s = src:find("local function buildIcons", 1, true)
+local e = src:find("local function updateInventory", 1, true)
+if s and e then
+    src = src:sub(1, s - 1) .. ICONS .. src:sub(e)
+end
+
+loadstring(src)()
